@@ -9,7 +9,15 @@
 #include <opencv2/imgproc/types_c.h>
 #include <opencv2/highgui/highgui.hpp>
 
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
 
+#include <c10/core/InferenceMode.h>
+#include <torch/cuda.h>
+
+
+#ifdef EFFICIENTVIT_BUILD_SELF_TESTS
 void test()
 {
 	register_activation_functions();
@@ -229,94 +237,181 @@ void test()
 	std::cout << "Output:\n" << std::get<0>(output20).sizes() << std::endl;
 	//std::cout << std::get<0>(output20) << std::endl;
 }
+#endif // EFFICIENTVIT_BUILD_SELF_TESTS
 
-inline torch::Tensor CVMatToTorchTensor(const cv::Mat img, const bool perm = true)
+inline torch::Tensor CVMatToTorchTensor(const cv::Mat &img)
 {
-	auto tensor_image = torch::from_blob(img.data, { img.rows, img.cols, img.channels() }, at::kByte);
-	if (perm)
-		tensor_image = tensor_image.permute({ 2,0,1 });
-	tensor_image.unsqueeze_(0);
-	tensor_image = (tensor_image.toType(c10::kFloat).div(255) - 0.5) / 0.5;
-	return tensor_image;		//tensor_image.clone();
+	TORCH_CHECK(img.type() == CV_8UC3, "CVMatToTorchTensor expects an 8-bit 3-channel RGB image");
+	TORCH_CHECK(img.isContinuous(), "CVMatToTorchTensor expects a continuous image");
+
+	auto tensor_image = torch::from_blob(
+		img.data,
+		{ img.rows, img.cols, img.channels() },
+		torch::TensorOptions().dtype(torch::kUInt8)
+	).permute({ 2, 0, 1 }).unsqueeze(0);
+
+	return (tensor_image.to(torch::kFloat32) / 255.0 - 0.5) / 0.5;
 }
 
-inline cv::Mat TorchTensorToCVMat(const torch::Tensor tensor_image, const bool perm = true)
+inline cv::Mat TorchTensorToCVMat(const torch::Tensor &tensor_image)
 {
-	auto t = tensor_image.detach().squeeze(0).cpu();
-	if (perm)
-		t = t.permute({ 1, 2, 0 });
-	t = (t.mul(0.5) + 0.5).mul(255).clamp(0, 255).to(torch::kU8);
-	cv::Mat result_img;
-	t = t.contiguous();
-	cv::Mat(static_cast<int>(t.size(0)), static_cast<int>(t.size(1)), CV_MAKETYPE(CV_8U, t.sizes().size() >= 3 ? static_cast<int>(t.size(2)) : 1), t.data_ptr()).copyTo(result_img);
-	return result_img;
+	TORCH_CHECK(tensor_image.dim() == 4 && tensor_image.size(1) == 3,
+		"TorchTensorToCVMat expects a [1, 3, H, W] tensor");
+
+	auto t = tensor_image.detach().squeeze(0).to(torch::kCPU)
+		.permute({ 1, 2, 0 }).contiguous();
+	t = (t * 0.5 + 0.5).mul(255).clamp(0, 255).to(torch::kU8).contiguous();
+
+	cv::Mat rgb(static_cast<int>(t.size(0)), static_cast<int>(t.size(1)), CV_8UC3);
+	std::memcpy(rgb.data, t.data_ptr(), static_cast<size_t>(t.numel()));
+
+	//Модель работает в RGB, OpenCV отображает/сохраняет BGR.
+	cv::Mat bgr;
+	cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
+	return bgr;
+}
+
+///Центральный квадратный кроп с сохранением пропорций и ресайз до size×size.
+inline cv::Mat CropAndResize(const cv::Mat &src, const int size)
+{
+	if (src.empty())
+		return src;
+
+	const int side = std::min(src.cols, src.rows);
+	const int x = (src.cols - side) / 2;
+	const int y = (src.rows - side) / 2;
+	const cv::Mat cropped = src(cv::Rect(x, y, side, side));
+
+	cv::Mat resized;
+	const int interpolation = side > size ? cv::INTER_AREA : cv::INTER_LINEAR;
+	cv::resize(cropped, resized, cv::Size(size, size), 0, 0, interpolation);
+	return resized;
+}
+
+inline torch::Device ParseDevice(const std::string &name)
+{
+	if (name == "cpu")
+		return torch::kCPU;
+
+	if (name == "cuda" || name.rfind("cuda:", 0) == 0)
+	{
+		TORCH_CHECK(torch::cuda::is_available(), "CUDA was requested, but it is not available");
+		int index = 0;
+		if (name.size() > 5)
+			index = std::stoi(name.substr(5));
+		return torch::Device(torch::kCUDA, index);
+	}
+
+	throw std::invalid_argument("Unknown device '" + name + "'; expected cpu, cuda or cuda:N");
 }
 
 int main(int argc, const char* argv[])
 {
 	const char* keys =
 	{
-		"{ img   |img1.jpg                                   | Image | }"
-		"{ vit   |data/dc-ae-f32c32-in-1.0/model.safetensors | Path to EfficientVIT model | }"
-		"{ name  |dc-ae-f32c32-in-1.0                        | Name | }"
-		"{ show  |1                                          | Show result | }"
+		"{ img       |imgs/IMG_6265.JPG                                | Input image | }"
+		"{ vit       |../../data/dc-ae-f32c32-in-1.0/model.safetensors | Path to EfficientVIT model | }"
+		"{ name      |dc-ae-f32c32-in-1.0                              | Model name | }"
+		"{ device    |cuda                                              | Device: cpu, cuda or cuda:N | }"
+		"{ size      |512                                               | Input size (multiple of spatial compression ratio) | }"
+		"{ show      |0                                                 | Show result windows | }"
+		"{ out       |img_out.jpg                                       | Output image (empty to skip) | }"
+		"{ input_out |input_out.jpg                                     | Normalized input preview (empty to skip) | }"
 	};
 
 	cv::CommandLineParser parser(argc, argv, keys);
 	parser.printMessage();
+	if (!parser.check())
+	{
+		parser.printErrors();
+		return 1;
+	}
 
-	std::string imagePath = parser.get<std::string>("img");
-	std::string pathToVit = parser.get<std::string>("vit");
-	std::string name = parser.get<std::string>("name");
-	bool showResult = parser.get<int>("show") != 0;
-
-	torch::manual_seed(42);
-
-	//test();
+	const std::string imagePath = parser.get<std::string>("img");
+	const std::string pathToVit = parser.get<std::string>("vit");
+	const std::string name = parser.get<std::string>("name");
+	const std::string deviceName = parser.get<std::string>("device");
+	const int inputSize = parser.get<int>("size");
+	const bool showResult = parser.get<int>("show") != 0;
+	const std::string outputPath = parser.get<std::string>("out");
+	const std::string inputOutputPath = parser.get<std::string>("input_out");
 
 	try {
+		torch::manual_seed(42);
+
 		register_activation_functions();
 		register_norms();
-		torch::Device device = torch::kCUDA;
+
+		const torch::Device device = ParseDevice(deviceName);
 		DCAEConfig config = dc_ae_f32c32(name, pathToVit);
-		//Вывод конфигурации
-		std::cout << "Encoder Latent Channels: " << config.encoder.latent_channels << std::endl;
-		std::cout << "Decoder Latent Channels: " << config.decoder.latent_channels << std::endl;
-		std::cout << "Pretrained Path: " << config.pretrained_path << std::endl;
+
+		std::cout << "Model: " << name << std::endl;
+		std::cout << "Device: " << device << std::endl;
+		std::cout << "Encoder latent channels: " << config.encoder.latent_channels << std::endl;
+		std::cout << "Decoder latent channels: " << config.decoder.latent_channels << std::endl;
+		std::cout << "Pretrained path: " << config.pretrained_path << std::endl;
+
 		DCAE dcae(config);
 		dcae->eval();
 		dcae->to(device);
+
+		const int compressionRatio = dcae->spatial_compression_ratio();
+		if (inputSize < compressionRatio || inputSize % compressionRatio != 0)
+			throw std::invalid_argument("--size must be a positive multiple of " + std::to_string(compressionRatio));
 
 		cv::Mat img = cv::imread(imagePath, cv::IMREAD_COLOR);
 		if (img.empty())
 		{
 			std::cerr << "Can't read " << imagePath << std::endl;
-			return -1;
+			return 1;
 		}
-		cv::resize(img, img, cv::Size(512, 512));
+		img = CropAndResize(img, inputSize);
 
-		torch::Tensor input = CVMatToTorchTensor(img);
-		//torch::Tensor input = torch::randn({ 1, 3, 128, 128 });
-		std::cout << "input: " << input.sizes() << " " << input.mean() << " " << input.std() << std::endl;
-		auto latent = dcae->encode((input* config.scaling_factor.value()).to(device)) /* config.scaling_factor.value()*/;
-		std::cout << /*latent[0] <<*/ "latent: " << latent.sizes() << " " << latent.mean() << " " << latent.std() << std::endl;
-		auto out = dcae->decode(latent)/ config.scaling_factor.value();
-		std::cout << "out: " << out.sizes() << " " << out.mean() << " " << out.std() << std::endl;
-		auto img_out = TorchTensorToCVMat(out);
+		//OpenCV читает BGR, модель ожидает RGB.
+		cv::Mat imgRgb;
+		cv::cvtColor(img, imgRgb, cv::COLOR_BGR2RGB);
+		const torch::Tensor input = CVMatToTorchTensor(imgRgb);
+
+		torch::Tensor latent;
+		torch::Tensor out;
+		{
+			//Инференс без построения графа autograd.
+			c10::InferenceMode guard;
+			latent = dcae->encode(input.to(device));
+			out = dcae->decode(latent);
+		}
+
+		std::cout << "input: " << input.sizes() << std::endl;
+		std::cout << "latent: " << latent.sizes() << std::endl;
+		std::cout << "out: " << out.sizes() << std::endl;
+
+		const cv::Mat imgOut = TorchTensorToCVMat(out);
+
+		if (!outputPath.empty())
+		{
+			if (!cv::imwrite(outputPath, imgOut))
+				throw std::runtime_error("Failed to write " + outputPath);
+			std::cout << "Saved output: " << outputPath << std::endl;
+		}
+
+		if (!inputOutputPath.empty())
+		{
+			const cv::Mat inputOut = TorchTensorToCVMat(input);
+			if (!cv::imwrite(inputOutputPath, inputOut))
+				throw std::runtime_error("Failed to write " + inputOutputPath);
+			std::cout << "Saved input preview: " << inputOutputPath << std::endl;
+		}
 
 		if (showResult)
 		{
 			cv::imshow("img", img);
-			cv::imshow("img_out", img_out);
-		}
-		cv::imwrite("img_out.jpg", img_out);
-		cv::imwrite("input_out.jpg", TorchTensorToCVMat(input));
-		if (showResult)
+			cv::imshow("img_out", imgOut);
 			cv::waitKey(0);
-
-	} catch (const std::exception& e) {
+		}
+	} catch (const std::exception &e) {
 		std::cerr << "Error: " << e.what() << std::endl;
+		return 1;
 	}
-	
+
 	return 0;
 }

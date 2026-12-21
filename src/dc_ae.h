@@ -1,8 +1,22 @@
+#pragma once
+
 #include "act.h"
 #include "norm.h"
 #include "opt.h"
 
 #include "safetensors.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <variant>
+#include <vector>
 
 struct EncoderConfig {
 	int in_channels = -1;
@@ -63,7 +77,7 @@ struct DCAEConfig {
 
 
 ///
-void add_to_seq_block(
+inline void add_to_seq_block(
 	StackSequential seq,
 	const std::string &block_type,
 	int in_channels,
@@ -110,7 +124,7 @@ void add_to_seq_block(
 
 
 ///
-void add_to_seq_stage_main(
+inline void add_to_seq_stage_main(
 	StackSequential seq,
 	int width,
 	int depth,
@@ -158,7 +172,7 @@ void add_to_seq_stage_main(
 
 
 ///
-void add_to_seq_downsample_block(
+inline void add_to_seq_downsample_block(
 	StackSequential seq,
 	const std::string &block_type,
 	int in_channels,
@@ -221,7 +235,7 @@ void add_to_seq_downsample_block(
 
 
 ///
-void add_to_seq_upsample_block(
+inline void add_to_seq_upsample_block(
 	StackSequential seq,
 	const std::string &block_type,
 	int in_channels,
@@ -277,7 +291,7 @@ void add_to_seq_upsample_block(
 
 
 ///
-StackSequential build_encoder_project_in_block(
+inline StackSequential build_encoder_project_in_block(
 	int in_channels,
 	int out_channels,
 	int factor,
@@ -310,7 +324,7 @@ StackSequential build_encoder_project_in_block(
 
 
 ///
-StackSequential build_encoder_project_out_block(
+inline StackSequential build_encoder_project_out_block(
 	const int in_channels,
 	const int out_channels,
 	const std::string &norm,
@@ -363,7 +377,7 @@ StackSequential build_encoder_project_out_block(
 
 
 ///
-StackSequential build_decoder_project_in_block(
+inline StackSequential build_decoder_project_in_block(
 	int in_channels,
 	int out_channels,
 	const std::optional<std::string> &shortcut
@@ -403,7 +417,7 @@ StackSequential build_decoder_project_in_block(
 
 
 ///
-StackSequential build_decoder_project_out_block(
+inline StackSequential build_decoder_project_out_block(
 	const int in_channels,
 	const int out_channels,
 	const int factor,
@@ -657,246 +671,241 @@ public:
 		register_module("encoder", encoder_);		//???
 		register_module("decoder", decoder_);		//???
 
-		for (auto &k : this->named_parameters())
-			std::cout << k.key() << std::endl;
+		int64_t params_count = 0;
+		for (const auto &p : this->parameters())
+			params_count += p.numel();
+		std::cout << "Model params count: " << params_count << std::endl;
 
-		auto ParamsCount = [&]()
-		{
-			int result = 0;
-			for (auto p : this->parameters())
-			{
-				int ss = 1;
-				for (auto s : p.sizes())
-					ss *= s;
-				result += ss;
-			}
-			return result;
-		};
-		std::cout << "Model params count: " << ParamsCount() << std::endl;
-
-		if (cfg.pretrained_path != "")
+		if (!cfg.pretrained_path.empty())
 			load_model(torch::nn::ModuleHolder<DCAEImpl>(*this), cfg.pretrained_source, cfg.pretrained_path, torch::kCPU/*cfg_.Device*/);
+	}
+
+	static bool is_numeric_component(const std::string &s)
+	{
+		return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+	}
+
+	static std::vector<std::string> split_name(const std::string &name)
+	{
+		std::vector<std::string> parts;
+		size_t start = 0;
+		while (true)
+		{
+			const size_t dot = name.find('.', start);
+			if (dot == std::string::npos)
+			{
+				parts.push_back(name.substr(start));
+				break;
+			}
+			parts.push_back(name.substr(start, dot - start));
+			start = dot + 1;
+		}
+		return parts;
+	}
+
+	static std::string join_name(const std::vector<std::string> &parts)
+	{
+		std::string result;
+		for (size_t i = 0; i < parts.size(); i++)
+		{
+			if (i > 0)
+				result += '.';
+			result += parts[i];
+		}
+		return result;
+	}
+
+	static std::string shape_to_string(const std::vector<int64_t> &shape)
+	{
+		std::string result = "[";
+		for (size_t i = 0; i < shape.size(); i++)
+		{
+			if (i > 0)
+				result += ", ";
+			result += std::to_string(shape[i]);
+		}
+		return result + "]";
+	}
+
+	///Преобразует имя параметра C++-модели в имя ключа Python-чекпоинта.
+	///Правила:
+	///  stagesN               -> stages.N.op_list
+	///  project_in.N          -> project_in
+	///  encoder.project_out.N -> encoder.project_out
+	///  decoder.project_out.N -> decoder.project_out.op_list.N
+	///  main.N                -> main.op_list.N
+	static std::string modify_param_name(const std::string &name)
+	{
+		const std::vector<std::string> parts = split_name(name);
+		std::vector<std::string> result;
+		const bool is_decoder = !parts.empty() && parts[0] == "decoder";
+
+		for (size_t i = 0; i < parts.size(); i++)
+		{
+			const std::string &part = parts[i];
+
+			// "stages1" -> "stages.1.op_list"
+			if (part.size() > 6 && part.compare(0, 6, "stages") == 0 && is_numeric_component(part.substr(6)))
+			{
+				result.push_back("stages");
+				result.push_back(part.substr(6));
+				result.push_back("op_list");
+				continue;
+			}
+
+			// "project_in.0..." -> "project_in..."
+			if (part == "project_in" && i + 1 < parts.size() && is_numeric_component(parts[i + 1]))
+			{
+				result.push_back(part);
+				i++;
+				continue;
+			}
+
+			// encoder: "project_out.0..." -> "project_out..."
+			// decoder: "project_out.0..." -> "project_out.op_list.0..."
+			if (part == "project_out" && i + 1 < parts.size() && is_numeric_component(parts[i + 1]))
+			{
+				result.push_back(part);
+				if (is_decoder)
+					result.push_back("op_list");
+				else
+					i++;
+				continue;
+			}
+
+			// "main.0..." -> "main.op_list.0..."
+			if (part == "main" && i + 1 < parts.size() && is_numeric_component(parts[i + 1]))
+			{
+				result.push_back(part);
+				result.push_back("op_list");
+				continue;
+			}
+
+			result.push_back(part);
+		}
+
+		return join_name(result);
 	}
 
 	static void load_model(torch::nn::ModuleHolder<DCAEImpl> model, const std::string &pretrained_source, const std::string &pretrained_path, torch::Device device)
 	{
 		std::cout << "loading model weights..." << std::endl;
 
-		auto modify_param_name = [](const std::string &name)
+		if (pretrained_source != "dc-ae")
+			throw std::runtime_error("Unsupported pretrained_source '" + pretrained_source + "'; supported: dc-ae");
+
+		torch::NoGradGuard no_grad;
+
+		//1. Читаем и валидируем заголовок, не загружая данные тензоров.
+		const safetensors::FileHeader header = safetensors::read_safetensors_header(pretrained_path);
+
+		//2. Строим соответствие "ключ в файле" -> тензор модели.
+		struct Target
 		{
-			std::string modified_name = name;
-			size_t pos = 0;
-			const std::string stages = "stages";
-			//Ищем все вхождения подстроки "stages"
-			while ((pos = modified_name.find(stages, pos)) != std::string::npos)
-			{
-				//Заменяем на "stages."
-				modified_name.replace(pos, stages.length(), "stages.");
-				pos += stages.length() + 2;
-				//Вставляем подстроку ".op_list"
-				modified_name.insert(pos, ".op_list");
-			}
+			std::string file_key;
+			torch::Tensor tensor;
+			std::string model_key;
+		};
+		std::vector<Target> targets;
+		std::unordered_set<std::string> known_keys;
 
-			const std::string project_in = "project_in";
-			pos = 0;
-			//Ищем вхождениe подстроки "project_in"
-			if ((pos = modified_name.find(project_in, pos)) != std::string::npos)
-				if (isdigit(modified_name[pos + project_in.length() + 1]))
-				{
-					//И удаляем следующие два символа ".0"
-					modified_name.replace(pos + project_in.length(), 2, "");
-				}
-
-			const std::string project_out = "project_out";
-			pos = 0;
-			//Ищем вхождениe подстроки "project_out"
-			if ((pos = modified_name.find("encoder", pos)) != std::string::npos)
-				if ((pos = modified_name.find(project_out, pos)) != std::string::npos)
-					if (isdigit(modified_name[pos + project_out.length() + 1]))
-					{
-						//И удаляем следующие два символа ".0"
-						modified_name.replace(pos + project_out.length(), 2, "");
-					}
-
-			pos = 0;
-			//Ищем вхождениe подстроки "project_out"
-			if ((pos = modified_name.find("decoder", pos)) != std::string::npos)
-				if ((pos = modified_name.find(project_out, pos)) != std::string::npos)
-					if (isdigit(modified_name[pos + project_out.length() + 1]))
-					{
-						//Вставляем подстроку ".op_list"
-						modified_name.insert(pos + project_out.length(), ".op_list");
-					}
-
-			const std::string main = "main";
-			pos = 0;
-			//Ищем вхождениe подстроки "main"
-			if ((pos = modified_name.find(main, pos)) != std::string::npos)
-				if (isdigit(modified_name[pos + main.length() + 1]))
-				{
-					//Вставляем подстроку ".op_list"
-					modified_name.insert(pos+main.length(), ".op_list");
-				}
-			return modified_name;
+		auto add_target = [&](const std::string &model_key, const torch::Tensor &tensor)
+		{
+			const std::string file_key = modify_param_name(model_key);
+			known_keys.insert(file_key);
+			targets.push_back({ file_key, tensor, model_key });
 		};
 
+		for (const auto &param : model->named_parameters())
+			add_target(param.key(), param.value());
+		for (const auto &buffer : model->named_buffers())
+			add_target(buffer.key(), buffer.value());
 
-		auto unmodify_param_name = [](const std::string& name)
+		std::vector<std::string> missing;
+		std::vector<std::string> mismatched;
+		std::vector<std::string> unexpected;
+
+		for (const auto &target : targets)
 		{
-			std::string unmodified_name = name;
-			size_t pos = 0;
-
-			//1.Обработка "stages." и ".op_list"
-			const std::string stages = "stages.";
-			while ((pos = unmodified_name.find(stages, pos)) != std::string::npos)
+			const auto it = header.tensors.find(target.file_key);
+			if (it == header.tensors.end())
 			{
-				//Заменяем "stages." на "stages"
-				unmodified_name.replace(pos, stages.length(), "stages");
+				missing.push_back(target.file_key + " (model key: " + target.model_key + ")");
+				continue;
 			}
-
-			pos = 0;
-			const std::string oplist = ".op_list";
-			while ((pos = unmodified_name.find(oplist, pos)) != std::string::npos)
+			const auto expected = target.tensor.sizes().vec();
+			if (it->second.shape != expected)
 			{
-				//Удаляем ".op_list"
-				unmodified_name.replace(pos, oplist.length(), "");
+				mismatched.push_back(target.file_key + ": model expects " + shape_to_string(expected) +
+					", file contains " + shape_to_string(it->second.shape));
 			}
-
-			//2.Обработка project_in
-			const std::string project_in = "project_in";
-			pos = 0;
-			if ((pos = unmodified_name.find(project_in, pos)) != std::string::npos)
-			{
-				//Вставляем ".0" после project_in, если следующая часть не начинается с цифры
-				if (pos + project_in.length() < unmodified_name.length() &&
-					!isdigit(unmodified_name[pos + project_in.length()]))
-				{
-					unmodified_name.insert(pos + project_in.length(), ".0");
-				}
-			}
-
-			//3.Обработка project_out в encoder
-			const std::string project_out = "project_out";
-			pos = 0;
-			if ((pos = unmodified_name.find("encoder", pos)) != std::string::npos)
-			{
-				if ((pos = unmodified_name.find(project_out, pos)) != std::string::npos)
-				{
-					//Вставляем ".0" после project_out, если следующая часть не начинается с цифры
-					if (pos + project_out.length() < unmodified_name.length() &&
-						!isdigit(unmodified_name[pos + project_out.length()]))
-					{
-						unmodified_name.insert(pos + project_out.length(), ".0");
-					}
-				}
-			}
-
-			//4.Обработка project_out в decoder
-			pos = 0;
-			if ((pos = unmodified_name.find("decoder", pos)) != std::string::npos)
-			{
-				if ((pos = unmodified_name.find(project_out, pos)) != std::string::npos)
-				{
-					//Удаляем ".op_list" после project_out, если есть цифра
-					const std::string decoder_oplist = ".op_list";
-					size_t oplist_pos = pos + project_out.length();
-					if (unmodified_name.substr(oplist_pos, decoder_oplist.length()) == decoder_oplist)
-					{
-						if (oplist_pos + decoder_oplist.length() < unmodified_name.length() &&
-							isdigit(unmodified_name[oplist_pos + decoder_oplist.length()]))
-						{
-							unmodified_name.replace(oplist_pos, decoder_oplist.length(), "");
-						}
-					}
-				}
-			}
-
-			//5.Обработка main
-			pos = 0;
-			const std::string main = "main";
-			if ((pos = unmodified_name.find(main, pos)) != std::string::npos)
-			{
-				// Удаляем ".op_list" после main, если есть цифра
-				const std::string main_oplist = ".op_list";
-				size_t oplist_pos = pos + main.length();
-				if (unmodified_name.substr(oplist_pos, main_oplist.length()) == main_oplist)
-				{
-					if (oplist_pos + main_oplist.length() < unmodified_name.length() &&
-						isdigit(unmodified_name[oplist_pos + main_oplist.length()]))
-					{
-						unmodified_name.replace(oplist_pos, main_oplist.length(), "");
-					}
-				}
-			}
-
-			return unmodified_name;
-		};
-
-		if (pretrained_source == "dc-ae")
-		{
-			//Загрузка состояния модели из файла .safetensors
-			try {
-				torch::NoGradGuard no_grad;
-				//torch::load(model, pretrained_path);
-				std::unordered_map<std::string, torch::Tensor> state_dict = std::move(safetensors::load_safetensors(pretrained_path, device));
-
-				//Загрузка параметров weights & biases
-				for (const auto &param : model->named_parameters())
-				{
-					std::string modified_key = modify_param_name(param.key());
-					if (state_dict.find(modified_key) != state_dict.end())		//!!!Можно написать компаратор
-					{
-						if (param.value().sizes() != state_dict.at(modified_key).sizes())
-						{
-							std::cout << "Size mismatch for parameter " << modified_key << ". Model expects " << param.value().sizes() <<
-								", but loaded " << state_dict.at(modified_key).sizes() << std::endl;
-						}
-						param.value().detach_().copy_(state_dict.at(modified_key));
-					} else {
-						throw std::runtime_error("Missing parameter: " + modified_key + " " + param.key());
-					}
-				}
-
-				//Загрузка буферов running_mean, running_var...
-				for (const auto& buffer : model->named_buffers())
-				{
-					std::string modified_key = modify_param_name(buffer.key());
-					if (state_dict.find(modified_key) != state_dict.end())
-					{
-						if (buffer.value().sizes() != state_dict.at(modified_key).sizes())
-						{
-							std::cout << "Size mismatch for buffer " << modified_key << ". Model expects " << buffer.value().sizes() <<
-								", but loaded " << state_dict.at(modified_key).sizes() << std::endl;
-						}
-						buffer.value().detach_().copy_(state_dict.at(modified_key));
-					} else {
-						std::cout << "Warning: Missing buffer " << modified_key << std::endl;
-					}
-				}
-				
-				//!!!
-				for (const auto &param : state_dict)
-				{
-					std::string unmodified_key = unmodify_param_name(param.first);
-					if (model->named_parameters().find(unmodified_key) == nullptr && model->named_buffers().find(unmodified_key) == nullptr)
-					{
-						std::cout << param.first << " was not found" << std::endl;
-					}
-				}
-
-				std::cout << "Loaded " << model->named_parameters().size() << " parameters and " << model->named_buffers().size() << 
-					" buffers from " << state_dict.size() << std::endl;
-			} catch (std::exception &e) {
-				std::cout << e.what() << std::endl;
-			}
-		} else {
-			throw std::runtime_error("DCAEImpl error: NotImplementedError");
 		}
+
+		for (const auto &[key, info] : header.tensors)
+		{
+			if (known_keys.find(key) == known_keys.end())
+				unexpected.push_back(key);
+		}
+
+		auto format_list = [](const std::vector<std::string> &items)
+		{
+			std::string result;
+			for (size_t i = 0; i < items.size(); i++)
+			{
+				if (i > 0)
+					result += "\n  ";
+				result += items[i];
+			}
+			return result;
+		};
+
+		std::vector<std::string> errors;
+		if (!missing.empty())
+			errors.push_back("Missing parameters in checkpoint:\n  " + format_list(missing));
+		if (!mismatched.empty())
+			errors.push_back("Parameter shape mismatch:\n  " + format_list(mismatched));
+		if (!unexpected.empty())
+			errors.push_back("Unexpected tensors in checkpoint:\n  " + format_list(unexpected));
+
+		if (!errors.empty())
+		{
+			std::string message = "Failed to load weights from " + pretrained_path;
+			for (const auto &error : errors)
+				message += "\n" + error;
+			throw std::runtime_error(message);
+		}
+
+		//3. Читаем тензоры по одному и копируем прямо в параметры/буферы модели.
+		//   Пиковая память: один временный тензор + веса модели.
+		std::unordered_map<std::string, torch::Tensor> target_by_key;
+		target_by_key.reserve(targets.size());
+		for (const auto &target : targets)
+			target_by_key.emplace(target.file_key, target.tensor);
+
+		int64_t loaded = 0;
+		safetensors::read_safetensors_tensors(pretrained_path, header,
+			[&](const std::string &file_key, const safetensors::TensorInfo &, torch::Tensor &&cpu_tensor)
+			{
+				const auto it = target_by_key.find(file_key);
+				if (it == target_by_key.end())
+					return; // validated above; should not happen
+
+				auto &destination = it->second;
+				if (device.type() == torch::kCPU)
+					destination.detach_().copy_(cpu_tensor);
+				else
+					destination.detach_().copy_(cpu_tensor.to(device));
+				loaded++;
+			});
+
+		std::cout << "Loaded " << loaded << " tensors ("
+			<< model->named_parameters().size() << " parameters and "
+			<< model->named_buffers().size() << " buffers) from " << pretrained_path << std::endl;
 	}
 
 	int spatial_compression_ratio() const
 	{
-		return pow(2, int(decoder_.ptr()->GetNumStages()) - 1);
+		return 1 << (static_cast<int>(decoder_.ptr()->GetNumStages()) - 1);
 	}
 
 	torch::Tensor encode(torch::Tensor x)
@@ -911,6 +920,22 @@ public:
 		return x;
 	}
 
+	///Кодирует изображение и возвращает латент в масштабе diffusion-модели
+	///(latent * scaling_factor), как это делает Python-пайплайн.
+	torch::Tensor encode_scaled(torch::Tensor x)
+	{
+		TORCH_CHECK(cfg_.scaling_factor.has_value(), "encode_scaled: scaling_factor is not set");
+		return encode(x) * cfg_.scaling_factor.value();
+	}
+
+	///Принимает латент в масштабе diffusion-модели и декодирует его
+	///(latent / scaling_factor -> decoder).
+	torch::Tensor decode_scaled(torch::Tensor x)
+	{
+		TORCH_CHECK(cfg_.scaling_factor.has_value(), "decode_scaled: scaling_factor is not set");
+		return decode(x / cfg_.scaling_factor.value());
+	}
+
 	std::tuple<torch::Tensor, torch::Tensor, std::map<std::string, torch::Tensor>> forward(torch::Tensor x, int global_step)
 	{
 		x = encoder_->forward(x);
@@ -923,7 +948,7 @@ TORCH_MODULE(DCAE);
 
 
 ///
-DCAEConfig dc_ae_f32c32(const std::string &name, const std::string &pretrained_path)
+inline DCAEConfig dc_ae_f32c32(const std::string &name, const std::string &pretrained_path)
 {
 	DCAEConfig cfg;
 
@@ -944,17 +969,18 @@ DCAEConfig dc_ae_f32c32(const std::string &name, const std::string &pretrained_p
 		cfg.encoder.block_type = std::vector<std::string>{ "ResBlock", "ResBlock", "ResBlock", "EViTS5_GLU", "EViTS5_GLU", "EViTS5_GLU" };
 		cfg.encoder.width_list = { 128, 256, 512, 512, 1024, 1024 };
 		cfg.encoder.depth_list = { 2, 2, 2, 3, 3, 3 };
+		cfg.encoder.downsample_block_type = "Conv";
 
 		cfg.decoder.latent_channels = 32;
 		cfg.decoder.block_type = std::vector<std::string>{ "ResBlock", "ResBlock", "ResBlock", "EViTS5_GLU", "EViTS5_GLU", "EViTS5_GLU" };
 		cfg.decoder.width_list = { 128, 256, 512, 512, 1024, 1024 };
 		cfg.decoder.depth_list = { 3, 3, 3, 3, 3, 3 };
-		cfg.decoder.norm = { "trms2d" };
-		cfg.decoder.act = { "silu" };
-		cfg.scaling_factor = 0.41407;
 		cfg.decoder.upsample_block_type = "InterpolateConv";
+		cfg.decoder.norm = std::string("trms2d");
+		cfg.decoder.act = std::string("silu");
+		cfg.scaling_factor = 0.41407f;
 	} else {
-		throw std::runtime_error("NotImplementedError");
+		throw std::runtime_error("Unknown model name '" + name + "'; supported: dc-ae-f32c32-in-1.0, dc-ae-f32c32-mix-1.0, dc-ae-f32c32-sana-1.0");
 	}
 
 	cfg.pretrained_path = pretrained_path;

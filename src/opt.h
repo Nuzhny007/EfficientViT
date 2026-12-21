@@ -47,8 +47,10 @@ public:
 			register_module("dropout", DropoutLayer);
 		}
 		Conv = torch::nn::Conv2d(torch::nn::Conv2dOptions(in_channels, out_channels, { kernel_size, kernel_size}).padding(padding).stride({ stride, stride }).dilation({ dilation, dilation }).groups(groups).bias(use_bias));
-		NormLayer = build_norm(norm, out_channels);
-		Act = build_act(act_func);
+		if (!norm.empty())
+			NormLayer = build_norm(norm, out_channels);
+		if (!act_func.empty())
+			Act = build_act(act_func);
 		
 		register_module("conv", Conv);
 		if (NormLayer != nullptr)
@@ -136,7 +138,8 @@ public:
 	torch::Tensor forward(torch::Tensor x)
 	{
 		//Проверка, нужно ли выполнять апсемплинг
-		if ((Size.has_value() && check_current_size(x, Size.value())) || (Factor.has_value() && Factor.value()[0] == 1 && Factor.value()[1] == 1))
+		if ((Size.has_value() && check_current_size(x, Size.value())) ||
+			(Factor.has_value() && Factor.value().size() == 1 && Factor.value()[0] == 1.0))
 			return x;
 
 		//Конвертация типов, если необходимо
@@ -187,8 +190,8 @@ public:
 	torch::Tensor forward(torch::Tensor x)// const 
 	{
 		x = Conv->forward(x);
-		torch::nn::functional::PixelUnshuffleFuncOptions options(/*downscale_factor=*/Factor);
-		x = torch::nn::functional::pixel_unshuffle(x, Factor);
+		if (Factor > 1)
+			x = torch::nn::functional::pixel_unshuffle(x, Factor);
 		return x;
 	}
 };
@@ -206,21 +209,21 @@ public:
 	PixelUnshuffleChannelAveragingDownSampleLayerImpl(const int in_channels, const int out_channels, const int factor)
 		: InChannels(in_channels), OutChannels(out_channels), Factor(factor)
 	{
-		assert(in_channels * factor * factor % out_channels == 0);		//!!!
+		if (in_channels * factor * factor % out_channels != 0)
+			throw std::invalid_argument("PixelUnshuffleChannelAveragingDownSampleLayer: in_channels * factor^2 must be divisible by out_channels");
 		GroupSize = (in_channels * factor * factor) / out_channels;
 	}
 	virtual ~PixelUnshuffleChannelAveragingDownSampleLayerImpl() = default;
 
 	torch::Tensor forward(torch::Tensor x)
 	{
-		torch::nn::functional::PixelUnshuffleFuncOptions options(/*downscale_factor=*/Factor);
-		x = torch::nn::functional::pixel_unshuffle(x, options);
+		if (Factor > 1)
+			x = torch::nn::functional::pixel_unshuffle(x, Factor);
 		// Reshape and compute mean
 		auto sizes = x.sizes();
-		int B = sizes[0];
-		int C = sizes[1];
-		int H = sizes[2];
-		int W = sizes[3];
+		int64_t B = sizes[0];
+		int64_t H = sizes[2];
+		int64_t W = sizes[3];
 
 		x = x.view({B, OutChannels, GroupSize, H, W});
 		x = x.mean(/*dim=*/2);
@@ -261,8 +264,8 @@ public:
 	torch::Tensor forward(torch::Tensor x)
 	{
 		x = Conv->forward(x);
-		torch::nn::functional::PixelShuffleFuncOptions options(Factor);
-		x = torch::nn::functional::pixel_shuffle(x, options);
+		if (Factor > 1)
+			x = torch::nn::functional::pixel_shuffle(x, Factor);
 		return x;
 	}
 };
@@ -323,7 +326,8 @@ public:
 	ChannelDuplicatingPixelUnshuffleUpSampleLayerImpl(const int in_channels, const int out_channels, const int factor)
 		: InChannels(in_channels), OutChannels(out_channels), Factor(factor)
 	{
-		assert(out_channels * factor * factor % in_channels == 0);
+		if (out_channels * factor * factor % in_channels != 0)
+			throw std::invalid_argument("ChannelDuplicatingPixelUnshuffleUpSampleLayer: out_channels * factor^2 must be divisible by in_channels");
 		Repeats = (out_channels * factor * factor) / in_channels;
 	}
 	virtual ~ChannelDuplicatingPixelUnshuffleUpSampleLayerImpl() = default;
@@ -331,8 +335,8 @@ public:
 	torch::Tensor forward(torch::Tensor x)
 	{
 		x = x.repeat_interleave(Repeats, /*dim=*/1);		// Повторение каналов
-		torch::nn::functional::PixelShuffleFuncOptions options(Factor);
-		x = torch::nn::functional::pixel_shuffle(x, options);
+		if (Factor > 1)
+			x = torch::nn::functional::pixel_shuffle(x, Factor);
 		return x;
 	}
 };
@@ -796,7 +800,7 @@ public:
 		const std::vector<int> &scales = {5},
 		float eps = 1.0e-15) : KernelFuncName(kernel_func), Eps(eps)
 	{
-		Heads = heads.has_value() ? heads.value() : static_cast<int64_t>(in_channels * heads_ratio / dim );
+		Heads = heads.has_value() ? heads.value() : static_cast<int>(in_channels / dim * heads_ratio);
 		TotalDim = Heads * dim;
 		auto use_bias_tuple = val2tuple(use_bias);
 		Dim = dim;

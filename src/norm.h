@@ -38,7 +38,7 @@ private:
 public:
 	explicit TritonRMSNorm2dImpl(
 		int64_t num_channels,
-		float eps = 1e-8,
+		float eps = 1e-5,
 		bool elementwise_affine = true,
 		bool bias = true
 	) : Eps(eps), ElementwiseAffine(elementwise_affine), bias_(bias)
@@ -61,48 +61,35 @@ public:
 	torch::Tensor forward(torch::Tensor x)
 	{
 		//Input shape: [N, C, H, W]
+		//Matches Python TritonRMSNorm2d: RMS is computed over channels (dim=1)
+		//independently for every spatial position, then affine is applied and
+		//the result is written back in the input dtype.
 		auto input_dtype = x.dtype();
+		auto x_f = x.to(torch::kFloat32);
 
-		//Calculate variance over spatial dimensions (H, W)
-		auto variance = x.to(torch::kFloat32)
-			.pow(2)
-			.mean({ 2, 3 }, /*keepdim=*/true)		// Mean over H, W
-			.mean(1, /*keepdim=*/true);					// Mean over C
-
-		//Normalize
-		x = x * torch::rsqrt(variance + Eps);
+		//Mean square over C only: [N, 1, H, W]
+		auto mean_square = x_f.pow(2).mean(1, /*keepdim=*/true);
+		auto rrms = torch::rsqrt(mean_square + Eps);
+		auto out = x_f * rrms;
 
 		if (ElementwiseAffine && Weight.defined())
 		{
-			//Convert to weight's dtype if needed
-			if (Weight.dtype() == torch::kFloat16 || Weight.dtype() == torch::kBFloat16)
-			{
-				x = x.to(Weight.dtype());
-			}
+			auto weight = Weight.to(torch::kFloat32).view({ 1, -1, 1, 1 });
+			out = out * weight;
 
-			//Reshape weight and bias for broadcasting
-			auto weight = Weight.view({ 1, -1, 1, 1 });
-
-			//Apply weight
-			x = x * weight;
-
-			//Apply bias if defined
 			if (bias_ && Bias.defined())
 			{
-				auto bias_ = Bias.view({ 1, -1, 1, 1 });
-				x = x + bias_;
+				auto bias = Bias.to(torch::kFloat32).view({ 1, -1, 1, 1 });
+				out = out + bias;
 			}
-		} else {
-			// Restore original dtype if no affine transformation
-			x = x.to(input_dtype);
 		}
 
-		return x;
+		return out.to(input_dtype);
 	}
 };
 TORCH_MODULE(TritonRMSNorm2d);
 
-std::unordered_map<std::string, std::shared_ptr<torch::nn::Module>> REGISTERED_NORM_DICT;
+inline std::unordered_map<std::string, std::shared_ptr<torch::nn::Module>> REGISTERED_NORM_DICT;
 
 //Initialize registered norms
 inline void register_norms()
@@ -119,24 +106,24 @@ inline std::shared_ptr<torch::nn::Module> build_norm(
 	const int64_t &num_features
 	//const std::unordered_map<std::string, double> &kwargs
 ){
-	std::shared_ptr<torch::nn::Module> result;
-
-	if (REGISTERED_NORM_DICT.find(name) != REGISTERED_NORM_DICT.end())
-	{
-		//if (name == "ln" || name == "ln2d" || name == "trms2d") kwargs["normalized_shape"] = num_features else kwargs["num_features"] = num_features;
-		if (name == "bn2d")
-			result = torch::nn::BatchNorm2d(torch::nn::BatchNorm2dOptions({num_features})/*.eps(1e-5).momentum(0.1).affine(true).track_running_stats(true)*/).ptr();
-		if (name == "ln")
-			result = torch::nn::LayerNorm(torch::nn::LayerNormOptions({num_features})/*.elementwise_affine(elementwise_affine).eps(eps)*/).ptr();
-		if (name == "ln2d")
-			result = LayerNorm2d(torch::nn::LayerNormOptions({num_features})/*.elementwise_affine(elementwise_affine).eps(eps)*/).ptr();
-		if (name == "trms2d")
-			result = TritonRMSNorm2d(num_features).ptr();
-		REGISTERED_NORM_DICT[name] = result;
-	} else {
-		std::cout<<"build_norm: unregistered norm "<<name<<"!"<<std::endl;
+	//Empty name means "no normalization"
+	if (name.empty())
 		return nullptr;
-	}
+
+	if (REGISTERED_NORM_DICT.find(name) == REGISTERED_NORM_DICT.end())
+		throw std::runtime_error("build_norm: unregistered norm " + name);
+
+	std::shared_ptr<torch::nn::Module> result;
+	if (name == "bn2d")
+		result = torch::nn::BatchNorm2d(torch::nn::BatchNorm2dOptions({num_features})/*.eps(1e-5).momentum(0.1).affine(true).track_running_stats(true)*/).ptr();
+	else if (name == "ln")
+		result = torch::nn::LayerNorm(torch::nn::LayerNormOptions({num_features})/*.elementwise_affine(elementwise_affine).eps(eps)*/).ptr();
+	else if (name == "ln2d")
+		result = LayerNorm2d(torch::nn::LayerNormOptions({num_features})/*.elementwise_affine(elementwise_affine).eps(eps)*/).ptr();
+	else if (name == "trms2d")
+		result = TritonRMSNorm2d(num_features).ptr();
+	else
+		throw std::runtime_error("build_norm: unregistered norm " + name);
 
 	return result;
 }
